@@ -5,8 +5,8 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import fitz  # PyMuPDF
-import sqlite_vec
+import numpy as np
+import pymupdf as fitz
 from google import genai
 from google.genai import types
 
@@ -15,16 +15,12 @@ EMBED_DIM = 768  # Matryoshka reduction for small SQLite footprint
 
 
 def serialize_f32(vector: List[float]) -> bytes:
-    """Packs float list into raw bytes for sqlite-vec."""
+    """Packs float list into raw bytes for SQLite BLOB storage."""
     return struct.pack(f"{len(vector)}f", *vector)
 
 
 def get_connection(db_path: str = "knowledge.db") -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path, check_same_thread=False)
-    conn.enable_load_extension(True)
-    sqlite_vec.load(conn)
-    conn.enable_load_extension(False)
-    return conn
+    return sqlite3.connect(db_path, check_same_thread=False)
 
 
 def init_db(db_path: str = "knowledge.db") -> None:
@@ -64,11 +60,11 @@ def init_db(db_path: str = "knowledge.db") -> None:
         )
     """)
 
-    # Lightweight semantic search (same SQLite file)
-    cur.execute(f"""
-        CREATE VIRTUAL TABLE IF NOT EXISTS sections_vec USING vec0(
+    # Lightweight semantic search stored as raw float32 BLOB (works on any Python build)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS sections_vec (
             node_id TEXT PRIMARY KEY,
-            embedding float[{EMBED_DIM}]
+            embedding BLOB NOT NULL
         )
     """)
 
@@ -93,7 +89,10 @@ def extract_pdf_sections(pdf_bytes: bytes, doc_id: str) -> Tuple[List[Dict], Lis
             else:
                 end_idx = total_pages - 1
 
-            pages_text = [doc[p].get_text("text") for p in range(start_idx, min(end_idx + 1, total_pages))]
+            pages_text = [
+                doc[p].get_text("text")
+                for p in range(start_idx, min(end_idx + 1, total_pages))
+            ]
             content = "\n".join(pages_text).strip()
             node_id = f"{doc_id}::s{i+1}"
 
@@ -173,7 +172,7 @@ def index_document(
     db_path: str = "knowledge.db",
     gemini_api_key: Optional[str] = None,
 ) -> Dict:
-    """Indexes a PDF atomically into TOC + FTS5 + optional sqlite-vec."""
+    """Indexes a PDF atomically into TOC + FTS5 + optional BLOB embeddings."""
     init_db(db_path)
     doc_id = Path(filename).stem.replace(" ", "_").lower()
     toc_tree, sections = extract_pdf_sections(pdf_bytes, doc_id)
@@ -200,7 +199,15 @@ def index_document(
         cur.execute(
             """INSERT INTO sections (node_id, doc_id, title, level, page_start, page_end, content)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (s["node_id"], s["doc_id"], s["title"], s["level"], s["page_start"], s["page_end"], s["content"]),
+            (
+                s["node_id"],
+                s["doc_id"],
+                s["title"],
+                s["level"],
+                s["page_start"],
+                s["page_end"],
+                s["content"],
+            ),
         )
         cur.execute(
             "INSERT INTO sections_fts (node_id, doc_id, title, content) VALUES (?, ?, ?, ?)",
@@ -239,14 +246,24 @@ def _fts_search(conn: sqlite3.Connection, query: str, limit: int = 10) -> List[s
 
 
 def _vec_search(conn: sqlite3.Connection, query: str, api_key: str, limit: int = 10) -> List[str]:
-    q_vec = embed_texts_byok([query], api_key)[0]
-    cur = conn.execute(
-        """SELECT node_id FROM sections_vec
-           WHERE embedding MATCH ? AND k = ?
-           ORDER BY distance""",
-        (serialize_f32(q_vec), limit),
-    )
-    return [r[0] for r in cur.fetchall()]
+    q_vec = np.array(embed_texts_byok([query], api_key)[0], dtype=np.float32)
+    q_norm = np.linalg.norm(q_vec)
+    if q_norm == 0:
+        return []
+
+    rows = conn.execute("SELECT node_id, embedding FROM sections_vec").fetchall()
+    if not rows:
+        return []
+
+    scored = []
+    for nid, blob in rows:
+        vec = np.frombuffer(blob, dtype=np.float32)
+        denom = q_norm * np.linalg.norm(vec)
+        sim = float(np.dot(q_vec, vec) / denom) if denom > 0 else 0.0
+        scored.append((sim, nid))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [nid for _, nid in scored[:limit]]
 
 
 def search_nodes(
@@ -256,7 +273,7 @@ def search_nodes(
     db_path: str = "knowledge.db",
     gemini_api_key: Optional[str] = None,
 ) -> Dict:
-    """Runs vectorless (FTS5), vector (sqlite-vec), or RRF hybrid retrieval."""
+    """Runs vectorless (FTS5), vector (numpy cosine), or RRF hybrid retrieval."""
     init_db(db_path)
     conn = get_connection(db_path)
     t0 = time.perf_counter()
@@ -281,7 +298,9 @@ def search_nodes(
     for rank, nid in enumerate(vec_ids, start=1):
         scores[nid] = scores.get(nid, 0.0) + 1.0 / (k + rank)
 
-    ranked_ids = [nid for nid, _ in sorted(scores.items(), key=lambda x: x[1], reverse=True)][:limit]
+    ranked_ids = [
+        nid for nid, _ in sorted(scores.items(), key=lambda x: x[1], reverse=True)
+    ][:limit]
 
     results = []
     for nid in ranked_ids:
