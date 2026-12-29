@@ -1,13 +1,14 @@
+import json
 import time
 import requests
 import streamlit as st
 from google import genai
-from indexer import index_document, init_db, search_nodes
+from indexer import get_connection, index_document, init_db, search_nodes
 
 DB_PATH = "knowledge.db"
 init_db(DB_PATH)
 
-st.set_page_config(page_title="mcp-toc-rag · Hybrid Vectorless RAG", layout="wide")
+st.set_page_config(page_title="mcp-toc-rag · Hybrid Vectorless RAG Benchmark", layout="wide")
 
 # Set in Streamlit Cloud Secrets: BACKEND_URL = "https://<your-render-url>.onrender.com"
 BACKEND_URL = st.secrets.get("BACKEND_URL", "").rstrip("/")
@@ -17,7 +18,6 @@ def ensure_backend_awake(base_url: str, max_attempts: int = 12, delay_sec: int =
     """Pings /health on Render free tier with graceful cold-start retries."""
     if not base_url:
         return True
-
     if st.session_state.get("backend_warm", False):
         return True
 
@@ -72,9 +72,63 @@ def safe_post_file(path: str, filename: str, file_bytes: bytes, headers: dict):
         st.rerun()
 
 
-# --- UI ---
+def run_search(query: str, mode: str, headers: dict, api_key: str):
+    if BACKEND_URL:
+        return safe_post_json(
+            "/search",
+            {"query": query, "mode": mode, "limit": 5},
+            headers,
+        )
+    return search_nodes(
+        query=query,
+        mode=mode,
+        limit=5,
+        db_path=DB_PATH,
+        gemini_api_key=api_key or None,
+    )
+
+
+def get_local_tocs():
+    conn = get_connection(DB_PATH)
+    rows = conn.execute("SELECT doc_id, filename, toc_json FROM documents").fetchall()
+    conn.close()
+    return [{"doc_id": r[0], "filename": r[1], "toc": json.loads(r[2])} for r in rows]
+
+
+def render_column_results(col, title: str, subtitle: str, res: dict, highlight: bool = False):
+    with col:
+        if highlight:
+            st.success(f"**{title}**\n\n{subtitle}")
+        else:
+            st.info(f"**{title}**\n\n{subtitle}")
+
+        if not res:
+            st.caption("No response yet.")
+            return
+
+        m1, m2 = st.columns(2)
+        m1.metric("Latency", f"{res['latency_ms']} ms")
+        match_count = len(res.get("results", []))
+        m2.metric("Sections Found", match_count)
+
+        results = res.get("results", [])
+        if not results:
+            st.caption("No matching sections found.")
+            return
+
+        for idx, r in enumerate(results[:3], start=1):
+            label = f"#{idx} Match · {r['title']} (p. {r['pages']})"
+            with st.expander(label, expanded=(idx == 1 and highlight)):
+                st.write(r["content"][:1800] + ("…" if len(r["content"]) > 1800 else ""))
+
+
+# --- Header: What This Proves ---
 st.title("mcp-toc-rag")
-st.caption("Local-first Hybrid RAG (TOC Tree + SQLite FTS5 + Cosine RRF) · 100% BYOK")
+st.markdown(
+    "> **Why this exists:** Standard vector RAG blindly chops PDFs into fragments and wastes RAM. "
+    "**`mcp-toc-rag`** extracts the real **Table of Contents** into a single SQLite file and runs "
+    "**exact keyword search (FTS5)** + **semantic cosine search** side by side to return **complete, unbroken sections** in milliseconds."
+)
 
 if BACKEND_URL:
     if not ensure_backend_awake(BACKEND_URL):
@@ -82,27 +136,28 @@ if BACKEND_URL:
 
 fallback_ready = st.session_state.get("fallback_ready", False)
 
+# --- Sidebar ---
 with st.sidebar:
-    st.header("1. BYOK Settings")
+    st.header("1. Upload a PDF")
+    uploaded = st.file_uploader("Drop a structured PDF (paper, manual, filing)", type=["pdf"])
+
+    st.header("2. Optional API Key (BYOK)")
     api_key = st.text_input(
-        "Gemini API Key (optional)",
+        "Gemini API Key",
         type="password",
-        help="Uses your key first (no rate limit). If left blank, uses the rate-limited demo key on the backend if configured.",
+        help="Optional. Uses your key first (no rate limit). If blank, falls back to the rate-limited demo key on Render.",
     )
     if BACKEND_URL:
-        badge = "🟢 Demo key active" if fallback_ready else "🟡 Vectorless demo mode"
-        st.caption(f"Connected to `{BACKEND_URL}` · {badge}")
+        badge = "🟢 Demo key active" if fallback_ready else "🟡 Vectorless-only mode"
+        st.caption(f"Backend: `{BACKEND_URL}`\n\n{badge}")
     else:
-        st.caption("💻 Running in local SQLite mode (`knowledge.db`)")
+        st.caption("💻 Local SQLite mode (`knowledge.db`)")
 
-    st.divider()
-    st.header("2. Upload PDF")
-    uploaded = st.file_uploader("Drop a structured PDF", type=["pdf"])
     if uploaded and st.button("Index Document", type="primary", use_container_width=True):
         pdf_bytes = uploaded.read()
         headers = {"X-Gemini-API-Key": api_key.strip()} if api_key.strip() else {}
 
-        with st.spinner("Parsing TOC tree & indexing..."):
+        with st.spinner("Extracting Table of Contents & indexing..."):
             if BACKEND_URL:
                 stats = safe_post_file("/index", uploaded.name, pdf_bytes, headers)
             else:
@@ -115,81 +170,89 @@ with st.sidebar:
 
         if stats:
             st.success(
-                f"Indexed **{stats['doc_id']}** · {stats['sections']} sections · "
-                f"{stats['vectors_indexed']} vectors"
+                f"Indexed **{stats['doc_id']}**\n\n"
+                f"• {stats['sections']} unbroken sections\n"
+                f"• {stats['vectors_indexed']} semantic vectors"
             )
             if stats.get("note"):
                 st.info(stats["note"])
 
-mode = st.radio(
-    "Retrieval Mode",
-    options=["vectorless", "vector", "hybrid"],
-    format_func=lambda m: {
-        "vectorless": "Vectorless (TOC + FTS5 BM25 — 0 API cost)",
-        "vector": "Vector Only (Cosine BLOB)",
-        "hybrid": "Hybrid (FTS5 + Cosine + RRF)",
-    }[m],
-    horizontal=True,
-)
+# --- Local TOC Tree Viewer ---
+if not BACKEND_URL:
+    tocs = get_local_tocs()
+    if tocs:
+        with st.expander("📑 View Extracted Table of Contents (TOC Tree)", expanded=False):
+            for doc in tocs:
+                st.markdown(f"**{doc['filename']}** (`{doc['doc_id']}`)")
+                for node in doc["toc"]:
+                    indent = "  " * max(0, node["level"] - 1)
+                    st.text(f"{indent}• {node['title']}  (Pages {node['pages']})")
 
-query = st.text_input("Ask a question about your uploaded document:")
+# --- Main Benchmark Input ---
+st.divider()
+query = st.text_input(
+    "Ask a question to compare all 3 retrieval modes side by side:",
+    placeholder="Try an exact term/section number OR a paraphrased question…",
+)
 
 if query:
     headers = {"X-Gemini-API-Key": api_key.strip()} if api_key.strip() else {}
+    can_run_vec = bool(BACKEND_URL) or bool(api_key.strip())
 
-    # Only block in local mode when no key is provided
-    if not BACKEND_URL and mode in ("vector", "hybrid") and not api_key.strip():
-        st.warning("Enter your Gemini API key in the sidebar for local vector/hybrid search, or switch to Vectorless.")
+    with st.spinner("Running Vectorless, Vector, and Hybrid RRF side by side..."):
+        res_vec_less = run_search(query, "vectorless", headers, api_key.strip())
+        res_vec = run_search(query, "vector", headers, api_key.strip()) if can_run_vec else None
+        res_hybrid = run_search(query, "hybrid", headers, api_key.strip()) if can_run_vec else res_vec_less
+
+    st.subheader("Side-by-Side Retrieval Benchmark")
+    c1, c2, c3 = st.columns(3)
+
+    render_column_results(
+        c1,
+        "1. Vectorless (TOC + FTS5)",
+        "Best for exact terms, IDs & numbers. **0 API calls.**",
+        res_vec_less,
+    )
+    if can_run_vec:
+        render_column_results(
+            c2,
+            "2. Vector Only (Cosine BLOB)",
+            "Best for paraphrased or synonym questions.",
+            res_vec,
+        )
+        render_column_results(
+            c3,
+            "3. Hybrid (RRF Fusion — Winner)",
+            "Fuses exact + semantic rank. Returns full unbroken section.",
+            res_hybrid,
+            highlight=True,
+        )
     else:
-        with st.spinner("Searching..."):
-            if BACKEND_URL:
-                res = safe_post_json(
-                    "/search",
-                    {"query": query, "mode": mode, "limit": 5},
-                    headers,
+        with c2:
+            st.warning("Enter a Gemini API key in the sidebar to run **Vector Only** in local mode.")
+        with c3:
+            st.warning("Enter a Gemini API key in the sidebar to run **Hybrid RRF** in local mode.")
+
+    # Grounded Answer synthesis using the top Hybrid sections (when visitor provides a key)
+    if api_key.strip() and res_hybrid and res_hybrid.get("results"):
+        st.divider()
+        st.subheader("Grounded Answer (from Top Hybrid Sections)")
+        context_block = "\n\n".join(
+            f"[{r['title']} | Pages {r['pages']}]\n{r['content'][:2500]}"
+            for r in res_hybrid["results"][:3]
+        )
+        with st.spinner("Synthesizing answer..."):
+            try:
+                client = genai.Client(api_key=api_key.strip())
+                prompt = (
+                    "Answer strictly using the provided document sections. "
+                    "Cite exact section titles and page numbers.\n\n"
+                    f"Context:\n{context_block}\n\nQuestion: {query}"
                 )
-            else:
-                res = search_nodes(
-                    query=query,
-                    mode=mode,
-                    limit=5,
-                    db_path=DB_PATH,
-                    gemini_api_key=api_key.strip() or None,
+                answer = client.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents=prompt,
                 )
-
-        if res:
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Retrieval Latency", f"{res['latency_ms']} ms")
-            c2.metric("FTS5 Hits", res["fts_hits"])
-            c3.metric("Vector Hits", res["vec_hits"])
-
-            if not res["results"]:
-                st.info("No matching sections found. Upload and index a PDF first.")
-            else:
-                # Synthesize grounded answer only when the user provided a key (or local key)
-                if api_key.strip():
-                    context_block = "\n\n".join(
-                        f"[{r['title']} | Pages {r['pages']}]\n{r['content'][:2500]}"
-                        for r in res["results"][:3]
-                    )
-                    with st.spinner("Synthesizing grounded answer..."):
-                        try:
-                            client = genai.Client(api_key=api_key.strip())
-                            prompt = (
-                                "Answer the question strictly using the provided document sections. "
-                                "Cite exact section titles and page numbers.\n\n"
-                                f"Context:\n{context_block}\n\nQuestion: {query}"
-                            )
-                            answer = client.models.generate_content(
-                                model="gemini-2.5-flash",
-                                contents=prompt,
-                            )
-                            st.subheader("Grounded Answer")
-                            st.write(answer.text)
-                        except Exception as e:
-                            st.warning(f"LLM synthesis skipped: {e}")
-
-                st.subheader("Retrieved Sections (Unbroken)")
-                for r in res["results"]:
-                    with st.expander(f"{r['title']} · Pages {r['pages']} · RRF {r['score']}"):
-                        st.write(r["content"][:4000])
+                st.write(answer.text)
+            except Exception as e:
+                st.warning(f"LLM synthesis skipped: {e}")
